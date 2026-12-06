@@ -4,7 +4,7 @@
 import { existsSync, mkdirSync, unlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { loadChannel } from "./channels.ts";
-import { parseListen, readConfig, type ChannelConfig } from "./config.ts";
+import { cantListen, parseListen, readConfig, type ChannelConfig } from "./config.ts";
 import { HOME } from "./home.ts";
 import { runningUp } from "./service.ts";
 import { commitOf } from "./version.ts";
@@ -16,7 +16,8 @@ const log = (who: string) => (line: string) => console.log(`${new Date().toISOSt
 /** Only one of these per install: a second would take work beside the first. */
 function lock() {
   const running = runningUp();
-  if (running !== null) throw new Error(`已经在跑了（进程 ${running}）`);
+  // Its own number is what was left behind: pid 1 every time in a container, and a matter of luck after a restart.
+  if (running !== null && running !== process.pid) throw new Error(`已经在跑了（进程 ${running}）`);
   const file = path.join(HOME, "up.pid");
   writeFileSync(file, String(process.pid));
   return () => {
@@ -32,29 +33,53 @@ function loadSecrets() {
   if (existsSync(file)) process.loadEnvFile(file);
 }
 
-/** A channel that stops for any reason is started again. */
-async function keepChannelRunning(
-  id: string,
-  { use, key, ...options }: ChannelConfig,
-  url: string,
-  signal: AbortSignal,
-) {
-  const say = log(id);
+/** What runs beside the hub is started again however it stops, after a pause: one that returned at once would hog it. */
+async function keepRunning(say: (line: string) => void, run: () => Promise<unknown>, signal: AbortSignal) {
   while (!signal.aborted) {
     try {
-      const start = await loadChannel(use ?? id);
-      await start({ hub: hubClient(url, key), options, log: say, signal });
+      await run();
+      if (signal.aborted) return;
+      say("stopped; starting again in 30 seconds");
     } catch (error) {
       say(`stopped: ${error}; starting again in 30 seconds`);
-      await new Promise((resolve) => setTimeout(resolve, 30_000));
     }
+    await new Promise((resolve) => setTimeout(resolve, 30_000));
   }
 }
 
+function keepChannelRunning(id: string, { use, key, ...options }: ChannelConfig, url: string, signal: AbortSignal) {
+  const say = log(id);
+  return keepRunning(
+    say,
+    async () => {
+      const start = await loadChannel(use ?? id);
+      await start({ hub: hubClient(url, key), options, log: say, signal });
+    },
+    signal,
+  );
+}
+
 export async function up() {
+  // Everything an Agent starts belongs to its turn: Windows ends the turn's job when the turn ends, and Unix signals the
+  // whole process group when it stops one. Restarting the hub that runs the turn from inside it would take that hub along.
+  // A throwaway hub on another home, as tests and acceptance runs start, goes with the turn as it should.
+  const { AGENT_AUTOLOOP_RUN: run, AGENT_AUTOLOOP_CONTEXT: context } = process.env;
+  const turn = run && context ? path.relative(HOME, context) : "";
+  if (turn && !turn.startsWith("..") && !path.isAbsolute(turn))
+    throw new Error(
+      `这是在第 ${run} 轮 Agent 里启动这个中台：这一轮结束或被停掉时，中台可能跟着一起结束，通道也会断。` +
+        `要重启：装了登录服务的运行 agent-autoloop service install；用「启动」文件夹的，结束 ${path.join(HOME, "up.pid")} 里记着的进程，十秒后会自动用新代码拉起；都没有的，请本人在自己的登录会话里启动。`,
+    );
   const config = readConfig();
   mkdirSync(HOME, { recursive: true, mode: 0o700 });
   const unlock = lock();
+  // Plugins run in this process, and an `error` event or a promise nobody handled is theirs to answer for, not the hub's.
+  // Everything that matters is in transactions, so the rest can carry on.
+  const stray = log("up");
+  process.on("uncaughtException", (error) => stray(`stray error: ${error?.stack ?? error}`));
+  process.on("unhandledRejection", (error) => stray(`stray error: ${(error as Error)?.stack ?? error}`));
+  // Except losing where the log goes: writing that down fails the same way, for ever. It stops, and a service brings it back.
+  for (const output of [process.stdout, process.stderr]) output.on("error", () => process.exit(1));
   const stop = new AbortController();
   const jobs: Promise<unknown>[] = [];
   let close = () => {};
@@ -70,7 +95,7 @@ export async function up() {
     const server = serve(port, host, { commit: commitOf() });
     server.on("listening", () => say(`listening on ${config.hub!.listen}`));
     server.on("error", (error) => {
-      say(`can't listen: ${error}`);
+      say(cantListen(error));
       process.exit(1);
     });
     close = () => {
@@ -80,8 +105,9 @@ export async function up() {
   }
   if (config.worker) {
     const { key, name, capacity, unreachable } = config.worker;
-    const worker = createWorker({ hub: hubClient(config.url, key), name, capacity, unreachable, log: log("worker") });
-    jobs.push(worker.run(stop.signal));
+    const say = log("worker");
+    const worker = createWorker({ hub: hubClient(config.url, key), name, capacity, unreachable, log: say });
+    jobs.push(keepRunning(say, () => worker.run(stop.signal), stop.signal));
   }
   for (const [id, channel] of Object.entries(config.channels ?? {})) {
     jobs.push(keepChannelRunning(id, channel, config.url, stop.signal));
